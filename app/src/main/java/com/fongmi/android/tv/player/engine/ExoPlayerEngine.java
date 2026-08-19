@@ -6,6 +6,7 @@ import androidx.media3.common.Format;
 import androidx.media3.common.MediaEdition;
 import androidx.media3.common.MediaItem;
 import androidx.media3.common.MediaMetadata;
+import androidx.media3.common.MimeTypes;
 import androidx.media3.common.PlaybackException;
 import androidx.media3.common.Player;
 import androidx.media3.common.Timeline;
@@ -17,9 +18,12 @@ import com.fongmi.android.tv.R;
 import com.fongmi.android.tv.bean.Track;
 import com.fongmi.android.tv.player.PlaybackTrace;
 import com.fongmi.android.tv.player.PlaybackResourceClassifier;
+import com.fongmi.android.tv.player.audio.PlaybackMediaClock;
+import com.fongmi.android.tv.player.audio.PlaybackMediaSignalHub;
 import com.fongmi.android.tv.player.exo.ErrorMsgProvider;
 import com.fongmi.android.tv.player.exo.ExoDecoderRuntimeProfiles;
 import com.fongmi.android.tv.player.exo.ExoDecoderRuntimeSession;
+import com.fongmi.android.tv.player.exo.ExoDolbyVisionPlaybackState;
 import com.fongmi.android.tv.player.exo.ExoFrameSchedulingPlayerSettings;
 import com.fongmi.android.tv.player.exo.ExoFrameSchedulingSessionLock;
 import com.fongmi.android.tv.player.exo.ExoUtil;
@@ -35,29 +39,55 @@ import com.fongmi.android.tv.setting.ExoPerformanceSetting;
 import com.fongmi.android.tv.setting.PlaybackPerformanceSetting;
 import com.fongmi.android.tv.setting.PlayerSetting;
 import com.fongmi.android.tv.utils.ResUtil;
+import com.github.catvod.crawler.SpiderDebug;
 
 import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Set;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 
 public class ExoPlayerEngine implements PlayerEngine {
+
+    private static final AtomicInteger PREPARE_GENERATION = new AtomicInteger();
+
+    public interface PrepareListener {
+
+        PrepareListener NONE = new PrepareListener() {
+        };
+
+        default void onPrepareStarted(int generation) {
+        }
+
+        default void onPrepareReady(int generation) {
+        }
+
+        default void onPrepareCanceled(int generation) {
+        }
+    }
 
     private final ErrorMsgProvider provider;
     private final PreCache preCache;
     private final Set<String> attemptedFormats;
+    private final PrepareListener prepareListener;
     private final ExoDecoderRuntimeSession decoderRuntimeSession;
+    private final ExoDolbyVisionPlaybackState dolbyVisionPlaybackState;
     private final ExoFrameSchedulingSessionLock frameSchedulingSessionLock;
+    private final PlaybackMediaSignalHub mediaSignals;
+    private final PlaybackMediaClock mediaClock;
     private PlaySpec spec;
     private String activeFormat;
     private ExoPlayer player;
+    private Player.Listener prepareReadyListener;
     private int decode;
+    private int pendingPrepareGeneration = -1;
     private boolean playWhenReady;
     private boolean cacheSessionActive;
     private boolean tunnelingFallbackAttempted;
     private boolean tunnelingEnabledForSession;
     private boolean decoderRuntimeEnabledForPlayer;
+    private boolean dv7Hdr10FallbackEnabledForPlayer;
     private ExoFrameSchedulingPlayerSettings frameSchedulingSettings;
     private ExoFrameSchedulingPlayerSettings pendingFrameSchedulingSettings;
     private ExoDecoderRuntimeSession.OutputConfig frameSchedulingOutput;
@@ -118,9 +148,23 @@ public class ExoPlayerEngine implements PlayerEngine {
     };
 
     public ExoPlayerEngine(int decode, Player.Listener listener) {
+        this(decode, listener, PrepareListener.NONE, null, null);
+    }
+
+    public ExoPlayerEngine(int decode, Player.Listener listener, PrepareListener prepareListener) {
+        this(decode, listener, prepareListener, null, null);
+    }
+
+    public ExoPlayerEngine(int decode, Player.Listener listener, PrepareListener prepareListener,
+                           PlaybackMediaSignalHub mediaSignals, PlaybackMediaClock mediaClock) {
+        this.mediaSignals = mediaSignals;
+        this.mediaClock = mediaClock;
         this.decoderRuntimeSession = ExoDecoderRuntimeProfiles.process().newSession();
+        this.dolbyVisionPlaybackState = new ExoDolbyVisionPlaybackState();
         this.decoderRuntimeEnabledForPlayer =
                 PlaybackPerformanceSetting.isAuto(PlayerSetting.EXO);
+        this.dv7Hdr10FallbackEnabledForPlayer =
+                PlaybackPerformanceSetting.isDv7Hdr10FallbackEnabled();
         this.frameSchedulingSettings =
                 ExoFrameSchedulingPlayerSettings.capture(decode);
         this.frameSchedulingSessionLock =
@@ -135,7 +179,10 @@ public class ExoPlayerEngine implements PlayerEngine {
                     listener,
                     false,
                     decoderRuntimeSession,
-                    frameSchedulingSettings);
+                    frameSchedulingSettings,
+                    dolbyVisionPlaybackState,
+                    mediaSignals,
+                    mediaClock);
         } catch (RuntimeException | Error e) {
             MediaSourceFactory.releaseCacheSession();
             throw e;
@@ -144,6 +191,7 @@ public class ExoPlayerEngine implements PlayerEngine {
         this.provider = new ErrorMsgProvider();
         this.preCache = new PreCache();
         this.attemptedFormats = new HashSet<>();
+        this.prepareListener = prepareListener == null ? PrepareListener.NONE : prepareListener;
         this.decode = decode;
         this.tunnelingEnabledForSession = ExoUtil.isTunnelingEnabled(decode, false);
         this.firstFrameRendered = false;
@@ -157,6 +205,7 @@ public class ExoPlayerEngine implements PlayerEngine {
 
     @Override
     public void release() {
+        cancelPendingPrepare();
         Runnable cacheRelease = null;
         if (cacheSessionActive) {
             cacheSessionActive = false;
@@ -168,11 +217,13 @@ public class ExoPlayerEngine implements PlayerEngine {
         cancelDecoderRuntimeStableWindow();
         finishDecoderRuntimeAttempt();
         PlaybackAnalyticsListener.finishSession(player.getCurrentPosition());
+        dolbyVisionPlaybackState.reset();
         player.release();
     }
 
     @Override
     public Player rebuild(Player.Listener listener) {
+        cancelPendingPrepare();
         ExoFrameSchedulingPlayerSettings schedulingSettings =
                 settingsForRebuild();
         preCache.stop("engine-rebuild");
@@ -181,11 +232,14 @@ public class ExoPlayerEngine implements PlayerEngine {
         cancelDecoderRuntimeStableWindow();
         finishDecoderRuntimeAttempt();
         PlaybackAnalyticsListener.finishSession(player.getCurrentPosition());
+        dolbyVisionPlaybackState.reset();
         player.release();
         PlaybackTrace.log("player-engine", getPlaybackTraceId(), "rebuild decode=%d", decode);
         tunnelingEnabledForSession = ExoUtil.isTunnelingEnabled(decode, tunnelingFallbackAttempted);
         decoderRuntimeEnabledForPlayer =
                 PlaybackPerformanceSetting.isAuto(PlayerSetting.EXO);
+        dv7Hdr10FallbackEnabledForPlayer =
+                PlaybackPerformanceSetting.isDv7Hdr10FallbackEnabled();
         frameSchedulingOutput = ExoDecoderRuntimeProfiles.currentOutput(
                 tunnelingEnabledForSession);
         player = ExoUtil.buildPlayer(
@@ -193,7 +247,10 @@ public class ExoPlayerEngine implements PlayerEngine {
                 listener,
                 tunnelingFallbackAttempted,
                 decoderRuntimeSession,
-                schedulingSettings);
+                schedulingSettings,
+                dolbyVisionPlaybackState,
+                mediaSignals,
+                mediaClock);
         frameSchedulingSettings = schedulingSettings;
         frameSchedulingSessionLock.onRendererRebuilt(
                 schedulingSettings.decision());
@@ -211,6 +268,12 @@ public class ExoPlayerEngine implements PlayerEngine {
         pendingFrameSchedulingSettings = null;
         frameSchedulingSessionLock.lockForNextPlayback(desired.decision());
         return false;
+    }
+
+    public boolean requiresDv7Hdr10FallbackRebuild() {
+        return dv7Hdr10FallbackEnabledForPlayer
+                != PlaybackPerformanceSetting
+                .isDv7Hdr10FallbackEnabled();
     }
 
     private ExoFrameSchedulingPlayerSettings settingsForRebuild() {
@@ -425,6 +488,7 @@ public class ExoPlayerEngine implements PlayerEngine {
         }
         resetAttemptedFormats();
         PlaybackTrace.log("player-engine", getPlaybackTraceId(), "restart decode=%d format=%s position=%d play=%s headers=%s urlLen=%d", decode, spec.getFormat(), position, playWhenReady, spec.getHeaders() == null ? 0 : spec.getHeaders().size(), spec.getUrl() == null ? 0 : spec.getUrl().length());
+        cancelPendingPrepare();
         preCache.stop("engine-restart");
         player.stop();
         startInternal(position, playWhenReady);
@@ -441,6 +505,7 @@ public class ExoPlayerEngine implements PlayerEngine {
 
     @Override
     public void stop() {
+        cancelPendingPrepare();
         preCache.stop("player-stop");
         cancelDecoderRuntimeStableWindow();
         finishDecoderRuntimeAttempt();
@@ -493,6 +558,11 @@ public class ExoPlayerEngine implements PlayerEngine {
     }
 
     @Override
+public void resetTrack(int type) {
+        TrackUtil.reset(player, type);
+    }
+
+    @Override
     public void restoreVideoTrack() {
         TrackUtil.enable(player, C.TRACK_TYPE_VIDEO);
     }
@@ -514,6 +584,14 @@ public class ExoPlayerEngine implements PlayerEngine {
 
     @Override
     public void setVideoEffects(List<Effect> effects) {
+        if (SpiderDebug.isEnabled()) {
+            Format format = getVideoFormat();
+            SpiderDebug.log("lut-exo", "set effects=%d state=%d position=%d video=%s",
+                    effects == null ? 0 : effects.size(),
+                    player.getPlaybackState(),
+                    player.getCurrentPosition(),
+                    format == null ? "unknown" : format.width + "x" + format.height + "/" + format.sampleMimeType);
+        }
         player.setVideoEffects(effects);
     }
 
@@ -545,6 +623,48 @@ public class ExoPlayerEngine implements PlayerEngine {
                 "",
                 "",
                 currentAnalyticsSession ? tunnelingEnabledForSession : null);
+    }
+
+    @Override
+    public VideoPlaybackDetails getVideoPlaybackDetails() {
+        PlaybackAnalyticsListener.Snapshot analytics =
+                PlaybackAnalyticsListener.getSnapshot();
+        boolean currentAnalyticsSession = !PlaybackTrace.NONE.equals(
+                getPlaybackTraceId()) && getPlaybackTraceId().equals(
+                PlaybackAnalyticsListener.getPlaybackTraceId());
+        ExoDolbyVisionPlaybackState.Snapshot fallback =
+                dolbyVisionPlaybackState.snapshot();
+        boolean transformed = fallback.hdr10FallbackActive()
+                || fallback.p81ConversionActive();
+        Format selected = TrackUtil.explicitlySelectedFormat(
+                getCurrentTracks(), C.TRACK_TYPE_VIDEO);
+        Format runtime = currentAnalyticsSession
+                ? analytics.videoFormat() : null;
+        Format source = transformed
+                && fallback.sourceFormat() != null
+                ? fallback.sourceFormat()
+                : selected != null ? selected : runtime;
+        Format output = transformed
+                && fallback.outputFormat() != null
+                ? fallback.outputFormat()
+                : runtime != null ? runtime : player.getVideoFormat();
+        int[] profileLevel = dolbyVisionProfileLevel(source);
+        String sourceCodecs = source == null || source.codecs == null
+                ? "" : source.codecs;
+        String decodedCodec = output == null ? ""
+                : output.codecs != null && !output.codecs.isBlank()
+                ? output.codecs
+                : output.sampleMimeType == null ? "" : output.sampleMimeType;
+        return new VideoPlaybackDetails(
+                sourceCodecs,
+                profileLevel[0],
+                profileLevel[1],
+                decodedCodec,
+                currentAnalyticsSession ? analytics.videoDecoderName() : "",
+                "",
+                output == null ? null : output.colorInfo,
+                fallback.hdr10FallbackActive(),
+                fallback.p81ConversionActive());
     }
 
     @Override
@@ -625,7 +745,7 @@ public class ExoPlayerEngine implements PlayerEngine {
         PlaybackTrace.log("exo-rtsp-live", getPlaybackTraceId(),
                 "action=seek-live-edge");
         player.seekToDefaultPosition();
-        player.prepare();
+        preparePlayer();
         return true;
     }
 
@@ -644,6 +764,7 @@ public class ExoPlayerEngine implements PlayerEngine {
         cancelDecoderRuntimeStableWindow();
         armTunnelingWatchdog();
         finishDecoderRuntimeAttempt();
+        dolbyVisionPlaybackState.reset();
         PlaybackAnalyticsListener.finishSession(player.getCurrentPosition());
         PlaybackAnalyticsListener.beginSession(
                 spec.getPlaybackTraceId(),
@@ -662,8 +783,44 @@ public class ExoPlayerEngine implements PlayerEngine {
         MediaItem item = ExoUtil.getMediaItem(spec.copyWithFormat(activeFormat), decode);
         player.setMediaItem(item, position);
         preCache.start(player, item, spec.getPlaybackTraceId(), spec.getPlaybackRoute());
-        player.prepare();
+        preparePlayer();
         if (playWhenReady) player.play();
+    }
+
+    private void preparePlayer() {
+        int generation = beginPrepare();
+        prepareListener.onPrepareStarted(generation);
+        player.prepare();
+    }
+
+    private int beginPrepare() {
+        cancelPendingPrepare();
+        int generation = PREPARE_GENERATION.incrementAndGet();
+        pendingPrepareGeneration = generation;
+        Player.Listener readyListener = new Player.Listener() {
+            @Override
+            public void onPlaybackStateChanged(int state) {
+                if (state != Player.STATE_READY || generation != pendingPrepareGeneration || prepareReadyListener != this) return;
+                player.removeListener(this);
+                prepareReadyListener = null;
+                pendingPrepareGeneration = -1;
+                prepareListener.onPrepareReady(generation);
+            }
+        };
+        prepareReadyListener = readyListener;
+        player.addListener(readyListener);
+        return generation;
+    }
+
+    @Override
+    public void cancelPendingPrepare() {
+        int generation = pendingPrepareGeneration;
+        if (generation < 0) return;
+        pendingPrepareGeneration = -1;
+        Player.Listener readyListener = prepareReadyListener;
+        prepareReadyListener = null;
+        if (readyListener != null) player.removeListener(readyListener);
+        prepareListener.onPrepareCanceled(generation);
     }
 
     private void finishDecoderRuntimeAttempt() {
@@ -714,9 +871,36 @@ public class ExoPlayerEngine implements PlayerEngine {
                 || lower.endsWith("-secure");
     }
 
+    private static int[] dolbyVisionProfileLevel(Format format) {
+        if (format == null) return new int[]{C.INDEX_UNSET, C.INDEX_UNSET};
+        String codecs = format.codecs == null ? "" : format.codecs.trim();
+        int comma = codecs.indexOf(',');
+        if (comma >= 0) codecs = codecs.substring(0, comma).trim();
+        String lower = codecs.toLowerCase(Locale.US);
+        boolean dolbyVision = MimeTypes.VIDEO_DOLBY_VISION.equals(
+                format.sampleMimeType) || lower.startsWith("dvhe.")
+                || lower.startsWith("dvh1.") || lower.startsWith("dvav.")
+                || lower.startsWith("dva1.");
+        if (!dolbyVision) return new int[]{C.INDEX_UNSET, C.INDEX_UNSET};
+        String[] parts = lower.split("\\.");
+        return new int[]{parseDolbyVisionPart(parts, 1),
+                parseDolbyVisionPart(parts, 2)};
+    }
+
+    private static int parseDolbyVisionPart(String[] parts, int index) {
+        if (parts == null || index < 0 || index >= parts.length) {
+            return C.INDEX_UNSET;
+        }
+        try {
+            return Integer.parseInt(parts[index]);
+        } catch (NumberFormatException ignored) {
+            return C.INDEX_UNSET;
+        }
+    }
+
     private ErrorAction seekToDefaultPosition() {
         player.seekToDefaultPosition();
-        player.prepare();
+        preparePlayer();
         return ErrorAction.RECOVERED;
     }
 
